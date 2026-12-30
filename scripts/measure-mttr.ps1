@@ -1,98 +1,89 @@
 <#
 .SYNOPSIS
-  Measures real MTTR for a green-then-bad deploy: inject a production fault into a
-  healthy deployment, then time how long until the self-healing controller rolls
-  it back and the live error signal returns to healthy. Averages over N runs.
+  Shows and times a self-heal, the way users see it. Needs .\quickstart.ps1 first.
 
 .DESCRIPTION
-  Prereqs (all on the kind dev loop):
-    1. Canary deployed and healthy         (.\scripts\deploy-local.ps1)
-    2. Observability up                     (kubectl apply -k k8s\observability)
-    3. Prometheus port-forwarded:           kubectl -n monitoring port-forward svc/prometheus 9090:9090
-    4. Canary port-forwarded (for load):    kubectl -n canary  port-forward svc/canary-app 8080:80
-    5. The controller running against it:
-         python controller\healer.py --prom-url http://localhost:9090 --threshold 0.2
-
-  This script injects the fault with `kubectl set env FAULT_MODE=true` (a new bad
-  revision that passes probes), which is exactly the "went bad after going green"
-  case the controller exists for. The controller's `rollout undo` reverts to the
-  prior healthy revision.
+  Each run ships a new version, waits until it is green, sends it steady traffic
+  through the ingress, then breaks it at runtime. The healer has to notice and
+  roll back. MTTR here = first failed request -> last failed request.
 
 .EXAMPLE
-  .\scripts\measure-mttr.ps1 -Iterations 3
+  .\scripts\measure-mttr.ps1                 # one run
+  .\scripts\measure-mttr.ps1 -Iterations 5   # five runs + average
 #>
 param(
-  [string]$PromUrl = "http://localhost:9090",
-  # Load goes through the ingress (localhost:80 + Host header), NOT a pod
-  # port-forward - a port-forward pins to one pod and dies when a rollout
-  # replaces it, killing the load mid-experiment. The ingress survives rollouts.
-  [string]$AppUrl  = "http://localhost:80",
-  [string]$HostHeader = "canary.127.0.0.1.nip.io",
-  [string]$Namespace = "canary",
-  [string]$Deployment = "canary-app",
-  [double]$Threshold = 0.2,
-  [int]$Iterations = 3
+  [int]$Iterations = 1,
+  [string]$Url = "http://127.0.0.1:80",
+  [string]$HostHeader = "canary.127.0.0.1.nip.io"
 )
 $ErrorActionPreference = "Stop"
 
-function Get-ErrRatio {
-  $expr = "sum(rate(http_requests_total{namespace=`"$Namespace`",status=~`"5..`"}[30s])) / clamp_min(sum(rate(http_requests_total{namespace=`"$Namespace`"}[30s])),0.001)"
-  $u = "$PromUrl/api/v1/query?query=" + [uri]::EscapeDataString($expr)
-  try {
-    $r = Invoke-RestMethod $u -TimeoutSec 5
-    if ($r.data.result.Count -eq 0) { return 0.0 }
-    return [double]$r.data.result[0].value[1]
-  } catch { return 0.0 }
-}
+function Get-HealerEvent { @(kubectl -n canary logs deploy/healer --tail=-1 | Where-Object { $_ -like '*"event"*' }) }
 
+kubectl -n canary rollout status deploy/healer --timeout=60s | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "The healer is not running. Run .\quickstart.ps1 first." }
+$healerEnv = (kubectl -n canary get deploy healer -o json | Out-String | ConvertFrom-Json).spec.template.spec.containers[0].env
+$cooldown = [int]($healerEnv | Where-Object { $_.name -eq "COOLDOWN" }).value
 $results = @()
-for ($n = 1; $n -le $Iterations; $n++) {
-  Write-Host "`n=== iteration $n/$Iterations ===" -ForegroundColor Cyan
 
-  # 1. Make sure we start healthy (clear any leftover fault env, wait for rollout).
-  kubectl -n $Namespace set env deploy/$Deployment FAULT_MODE- 2>$null | Out-Null
-  kubectl -n $Namespace rollout status deploy/$Deployment --timeout=120s | Out-Null
+for ($run = 1; $run -le $Iterations; $run++) {
+  if ($run -gt 1) {
+    Write-Host "waiting ${cooldown}s for the healer's cooldown"
+    Start-Sleep -Seconds ($cooldown + 5)
+  }
+  Write-Host "=== run $run/$Iterations" -ForegroundColor Cyan
+  kubectl -n canary set env deploy/canary-app "VERSION=run-$(Get-Date -Format yyyyMMddHHmmss)" | Out-Null
+  kubectl -n canary rollout status deploy/canary-app --timeout=120s | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "The new version did not become ready." }
+  Write-Host "new version is green"
 
-  # 2. Background load so rate() has signal. Hits the ingress (survives rollouts)
-  #    with an explicit Host header so no DNS is needed.
-  $load = Start-Job -ScriptBlock {
+  $load = Start-Job -ArgumentList $Url, $HostHeader -ScriptBlock {
     param($u, $h)
     while ($true) {
-      try { Invoke-WebRequest "$u/work" -Headers @{ Host = $h } -TimeoutSec 3 -UseBasicParsing | Out-Null } catch {}
+      $ok = $true
+      try { Invoke-WebRequest "$u/work" -Headers @{ Host = $h } -TimeoutSec 5 -UseBasicParsing | Out-Null } catch { $ok = $false }
+      [pscustomobject]@{ At = Get-Date; Ok = $ok }
+      Start-Sleep -Milliseconds 100
     }
-  } -ArgumentList $AppUrl, $HostHeader
-  Start-Sleep -Seconds 8   # let the baseline rate build up
+  }
+  try {
+    Start-Sleep -Seconds 12
+    $requests = @(Receive-Job $load)
+    if ($requests.Count -eq 0 -or @($requests | Where-Object { -not $_.Ok }).Count -gt 0) {
+      throw "The app was not healthy through $Url before the fault."
+    }
 
-  # 3. Inject the fault and start the clock.
-  Write-Host "injecting fault (FAULT_MODE=true) - deploy is now green-gone-bad" -ForegroundColor Yellow
-  $t0 = Get-Date
-  kubectl -n $Namespace set env deploy/$Deployment FAULT_MODE=true | Out-Null
+    $before = (Get-HealerEvent).Count
+    # Break every pod. Through the API server, because a port-forward reaches only one.
+    foreach ($pod in (kubectl -n canary get pods -l app.kubernetes.io/name=app -o name)) {
+      $name = $pod -replace '^pod/', ''
+      try { kubectl get --raw "/api/v1/namespaces/canary/pods/${name}:8080/proxy/fault/on" 2>$null | Out-Null } catch {}
+    }
+    Write-Host "fault injected, waiting for the healer" -ForegroundColor Yellow
 
-  # 4. Wait until the signal has gone bad and then recovered below threshold.
-  $sawBad = $false; $mttr = $null
-  $deadline = (Get-Date).AddSeconds(180)
-  while ((Get-Date) -lt $deadline) {
-    $ratio = Get-ErrRatio
-    if (-not $sawBad -and $ratio -gt $Threshold) { $sawBad = $true; Write-Host ("  breached: {0:P0}" -f $ratio) }
-    if ($sawBad -and $ratio -le $Threshold) { $mttr = ((Get-Date) - $t0).TotalSeconds; break }
-    Start-Sleep -Seconds 2
+    $answer = $null
+    $deadline = (Get-Date).AddSeconds(240)
+    while (-not $answer -and (Get-Date) -lt $deadline) {
+      Start-Sleep -Seconds 2
+      $all = @(Get-HealerEvent)
+      if ($all.Count -gt $before) { $answer = $all[-1] }
+    }
+    $requests = @(Receive-Job $load)
+  } finally {
+    Stop-Job $load
+    Remove-Job $load -Force
   }
 
-  Stop-Job $load -ErrorAction SilentlyContinue | Out-Null
-  Remove-Job $load -Force -ErrorAction SilentlyContinue | Out-Null
-
-  if ($mttr) {
-    Write-Host ("  MTTR = {0:N1}s" -f $mttr) -ForegroundColor Green
-    $results += $mttr
-  } else {
-    Write-Host "  no recovery within 180s - is the controller running?" -ForegroundColor Red
-  }
+  if (-not $answer) { throw "The healer did not answer within 240s." }
+  Write-Host "healer: $answer"
+  if ($answer -notlike '*"rollback_complete"*') { throw "The rollback did not work." }
+  if (@($requests | Select-Object -Last 5 | Where-Object { -not $_.Ok }).Count -gt 0) { throw "Requests are still failing." }
+  $failed = @($requests | Where-Object { -not $_.Ok })
+  if ($failed.Count -eq 0) { throw "No request failed, so there is nothing to time." }
+  $mttr = ($failed[-1].At - $failed[0].At).TotalSeconds
+  Write-Host ("users saw errors for {0:N1}s ({1} of {2} requests failed)" -f $mttr, $failed.Count, $requests.Count) -ForegroundColor Green
+  $results += $mttr
 }
 
-if ($results.Count -gt 0) {
-  $avg = ($results | Measure-Object -Average).Average
-  $min = ($results | Measure-Object -Minimum).Minimum
-  $max = ($results | Measure-Object -Maximum).Maximum
-  Write-Host ("`nMTTR over {0} runs: avg {1:N1}s (min {2:N1}s, max {3:N1}s)" -f $results.Count,$avg,$min,$max) -ForegroundColor Green
-  Write-Host "This is the number that goes in the README - measured, not guessed."
-}
+$m = $results | Measure-Object -Average -Minimum -Maximum
+Write-Host ("`nMTTR over {0} run(s): avg {1:N1}s (min {2:N1}s, max {3:N1}s)" -f $m.Count, $m.Average, $m.Minimum, $m.Maximum) -ForegroundColor Green

@@ -52,6 +52,13 @@ spec:
           env:
             - name: VERSION
               value: "dev" # overlays inject the build version
+          # DRAIN: keep serving for a moment after the pod is told to stop, until the
+          # ingress has stopped sending it requests. Without this, a normal rollout
+          # drops a few. Needs Kubernetes 1.30+ (built in, so no shell in the image).
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           # LIVENESS: is the process alive? Deliberately NOT tied to app health,
           # so a faulted-but-running pod is detected+rolled back, not silently
           # restarted (which would mask the bad deploy).

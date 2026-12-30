@@ -98,6 +98,7 @@ jobs:
           sed -i "s|newTag:.*|newTag: ${VERSION}|" kustomization.yaml
 
       - name: Apply
+        id: apply
         if: steps.guard.outputs.ready == 'true'
         run: kubectl apply -k k8s/apps/canary
 
@@ -126,10 +127,14 @@ jobs:
       # the last-good ReplicaSet and end the job red. This is PIPELINE rollback —
       # the deploy-time safety net. (Post-green production rollback is P4.)
       - name: Roll back on failure
-        if: failure() && steps.guard.outputs.ready == 'true'
+        if: failure() && steps.apply.outcome == 'success'
         run: |
           echo "Deploy failed — rolling back to previous revision."
+          rev=$(kubectl -n canary get deploy canary-app -o json | jq -r '.metadata.annotations["deployment.kubernetes.io/revision"]')
+          bad=$(kubectl -n canary get rs -l app.kubernetes.io/name=app -o json | jq -r --arg rev "$rev" '.items[] | select(.metadata.annotations["deployment.kubernetes.io/revision"] == $rev) | .metadata.name')
           kubectl -n canary rollout undo deploy/canary-app
+          # Tell the self-healing controller never to go back to this one.
+          kubectl -n canary annotate "rs/$bad" --overwrite "selfhealing-cicd/rolled-back-at=$(date -u +%FT%TZ)"
           kubectl -n canary rollout status deploy/canary-app --timeout=120s
           echo "Rolled back. Failing the job so the bad deploy is visible."
           exit 1

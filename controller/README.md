@@ -18,7 +18,14 @@ Every few seconds it asks Prometheus for the app's 5xx ratio (scoped by
 namespace), and ignores the app when there's no real traffic. If the ratio stays
 above the threshold for N **consecutive** checks (debounce, so one blip doesn't
 trigger it), it runs `kubectl rollout undo`, waits for the replacement to become
-healthy, then confirms recovery *from the same live signal* — and reports MTTR.
+healthy, reports MTTR, then checks that live traffic agrees (`signal_confirmed`).
+
+It goes back to the newest revision that was not itself rolled back. Each
+ReplicaSet it moves away from gets a `selfhealing-cicd/rolled-back-at` annotation,
+because a plain `rollout undo` right after a rollback returns to the bad release.
+
+If there is no such revision, or `kubectl` fails, or the pods never get healthy, it
+logs `ROLLBACK FAILED` with the reason and reports no MTTR.
 
 ```
        deploy goes green ──► runtime degradation ──► error ratio breaches
@@ -42,25 +49,25 @@ With the canary + observability up and Prometheus port-forwarded on :9090:
 python controller\healer.py --prom-url http://localhost:9090 --threshold 0.2
 ```
 
-Then prove it heals a green deploy that goes bad:
+Then prove it heals a green deploy that goes bad, and time it:
 
 ```powershell
-# in another shell, with a port-forward to the canary on :8080 and some traffic:
-Invoke-RestMethod -Method POST http://localhost:8080/fault/on
-# watch the controller log: breaches climb, then "Rolling back", then "RECOVERED. MTTR = ..."
+.\scripts\measure-mttr.ps1 -Iterations 5
 ```
 
-## Measure the number for your resume
+(That script reads the in-cluster healer, which the quickstart installs.)
 
-`scripts\measure-mttr.ps1` runs the whole experiment repeatedly and averages the
-MTTR — that measured value replaces any "under 30s" guess in the top-level
-README. (Don't ship a placeholder; that's the mistake Project 3's README made.)
+## Tests
+
+```sh
+python -m unittest discover -s controller
+```
 
 ## In-cluster (prod, P5)
 
 `k8s/controller/` runs the healer as a Deployment with a **namespace-scoped**
 Role — it can undo a rollout but touch nothing else (least privilege, and a nice
-security talking point). CI builds the image the same way it builds the canary.
+security talking point). The quickstart builds the image locally; CI does not build it yet.
 
 ## Design notes / honest limits
 
@@ -70,5 +77,10 @@ security talking point). CI builds the image the same way it builds the canary.
 - `rollout undo` reverts to the previous ReplicaSet, so there must be a prior
   good revision. If a *first* deploy is bad, the pipeline smoke test (P2) is the
   net that catches it — the two layers are complementary by design.
+- The error ratio covers every pod in the namespace over the last 30s, not one
+  revision. A fix shipped by hand while the app is failing can be judged on the
+  old pods' errors for that long.
+- It does not check how old the deploy is. If a dependency breaks days later, it
+  still rolls back, which won't help.
 - The controller reacts to symptoms (error rate), not root cause. That's correct
   for a safety mechanism: restore service first, diagnose after.

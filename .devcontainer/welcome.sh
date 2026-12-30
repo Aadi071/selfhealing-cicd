@@ -10,9 +10,7 @@ cat <<'EOF'
       ./quickstart.sh
 
   Then watch a green deploy heal itself:
-      kubectl -n canary port-forward svc/canary-app 8080:80 &
-      curl -XPOST http://localhost:8080/fault/on
-      kubectl -n canary logs deploy/healer -f
+      ./scripts/measure-mttr.sh
 
   Grafana:  kubectl -n monitoring port-forward svc/grafana 3000:3000
             (VS Code will offer to open the forwarded port)

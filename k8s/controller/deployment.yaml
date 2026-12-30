@@ -8,6 +8,8 @@ metadata:
     app.kubernetes.io/part-of: selfhealing-cicd
 spec:
   replicas: 1
+  strategy:
+    type: Recreate # never two healers at once: both would roll back
   selector:
     matchLabels:
       app.kubernetes.io/name: healer

@@ -49,6 +49,7 @@ kubectl kustomize "$ROOT/k8s/controller" \
 say "waiting for everything to be ready"
 kubectl -n canary     rollout status deploy/canary-app --timeout=150s
 kubectl -n canary     rollout status deploy/healer     --timeout=150s
+kubectl -n monitoring rollout status deploy/prometheus --timeout=180s
 kubectl -n monitoring rollout status deploy/grafana    --timeout=180s
 
 cat <<'EOF'
@@ -65,11 +66,8 @@ Open Grafana (anonymous view):
   # browse http://localhost:3000 -> "Canary Health & Deploys"
 
 See it heal a green deploy that goes bad:
-  # generate load + break it (in-cluster fault via the app):
-  kubectl -n canary port-forward svc/canary-app 8080:80
-  # in another shell:
-  curl -XPOST http://localhost:8080/fault/on
-  # ...the healer detects the error spike and rolls it back automatically.
+  ./scripts/measure-mttr.sh
+  # ships a new version, sends it traffic, breaks it, and times the rollback.
 
 Tear it all down:
   ./teardown.sh

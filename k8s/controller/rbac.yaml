@@ -14,12 +14,13 @@ metadata:
   namespace: canary
 rules:
   # rollout undo = read the ReplicaSet history + patch the Deployment back.
+  # Patch on replicasets is for marking the one that was rolled back.
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get", "list", "watch", "update", "patch"]
   - apiGroups: ["apps"]
     resources: ["replicasets"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["get", "list", "watch", "patch"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]

@@ -41,13 +41,17 @@ kubectl apply -k "$root\k8s\observability"
 
 Say "deploying the canary app"
 kubectl create namespace canary --dry-run=client -o yaml | kubectl apply -f -
+(kubectl kustomize "$root\k8s\apps\canary") -replace 'ghcr\.io/aadi071/canary:dev', 'canary:dev' | kubectl apply -f -
+
 Say "deploying the self-healing controller (in-cluster)"
 (kubectl kustomize "$root\k8s\controller") -replace 'ghcr\.io/aadi071/healer:dev', 'healer:dev' | kubectl apply -f -
 
 Say "waiting for everything to be ready"
-kubectl -n canary     rollout status deploy/canary-app --timeout=150s
-kubectl -n canary     rollout status deploy/healer     --timeout=150s
-kubectl -n monitoring rollout status deploy/grafana    --timeout=180s
+foreach ($d in @("canary/canary-app", "canary/healer", "monitoring/prometheus", "monitoring/grafana")) {
+  $ns, $name = $d -split "/"
+  kubectl -n $ns rollout status "deploy/$name" --timeout=180s
+  if ($LASTEXITCODE -ne 0) { throw "$d did not become ready. Look at: kubectl -n $ns get pods" }
+}
 
 Write-Host @"
 
@@ -63,13 +67,8 @@ Open Grafana (anonymous view):
   # browse http://localhost:3000 -> "Canary Health & Deploys"
 
 See it heal a green deploy that goes bad:
-  kubectl -n canary port-forward svc/canary-app 8080:80
-  # in another shell:
-  Invoke-RestMethod -Method POST http://localhost:8080/fault/on
-  # ...the healer detects the error spike and rolls it back automatically.
-
-Measure MTTR over 3 runs:
-  .\scripts\measure-mttr.ps1 -Iterations 3
+  .\scripts\measure-mttr.ps1
+  # ships a new version, sends it traffic, breaks it, and times the rollback.
 
 Tear it all down:
   .\teardown.ps1
