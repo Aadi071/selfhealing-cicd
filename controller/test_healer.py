@@ -15,12 +15,16 @@ def rs(name, revision, rolled_back=False, owner="uid-1"):
     notes = {healer.REVISION: str(revision)}
     if rolled_back:
         notes[healer.ROLLED_BACK] = "2026-01-01T00:00:00Z"
-    return {"metadata": {"name": name, "annotations": notes,
+    return {"kind": "ReplicaSet",
+            "metadata": {"name": name, "annotations": notes,
+                         "labels": {"pod-template-hash": f"hash-{name}"},
                          "ownerReferences": [{"uid": owner}]}}
 
 
 def deployment(revision):
-    return {"metadata": {"uid": "uid-1", "annotations": {healer.REVISION: str(revision)}}}
+    return {"kind": "Deployment",
+            "metadata": {"name": "app", "uid": "uid-1",
+                         "annotations": {healer.REVISION: str(revision)}}}
 
 
 class PickRevision(unittest.TestCase):
@@ -40,6 +44,14 @@ class PickRevision(unittest.TestCase):
                          ("a", None))
 
 
+class CurrentRelease(unittest.TestCase):
+    def test_is_the_hash_of_the_newest_revision(self):
+        self.assertEqual(healer.current_release(deployment(2), [rs("a", 1), rs("b", 2)]), "hash-b")
+
+    def test_no_replicaset_yet(self):
+        self.assertIsNone(healer.current_release(deployment(2), [rs("a", 1)]))
+
+
 class Loop(unittest.TestCase):
     """Drives tick() with a fake clock, a fake Prometheus and a fake kubectl."""
 
@@ -47,6 +59,8 @@ class Loop(unittest.TestCase):
         self.now = 1000.0
         self.rps, self.ratio = 5.0, GOOD
         self.sets = [rs("good", 1), rs("bad", 2)]
+        self.current = 2           # revision the Deployment points at
+        self.failing_release = "bad"  # whose pods self.ratio describes; others are fine
         self.failing = ()          # kubectl verbs that exit non-zero
         self.heals = True          # does a rollback bring the error ratio down?
         self.commands = []
@@ -68,10 +82,14 @@ class Loop(unittest.TestCase):
     def query(self, _url, expr):
         if isinstance(self.ratio, Exception):
             raise self.ratio
-        return self.ratio if "5.." in expr else self.rps
+        if "5.." not in expr:
+            return self.rps
+        # Without a release in the query, Prometheus would mix in the failing pods.
+        mine = f'pod_template_hash="hash-{self.failing_release}"' in expr
+        return self.ratio if mine or "pod_template_hash" not in expr else GOOD
 
-    def get(self, _ns, what):
-        return deployment(2) if what.startswith("deploy/") else {"items": self.sets}
+    def get(self, _ns, _what):
+        return {"items": [deployment(self.current), *self.sets]}
 
     def run_cmd(self, cmd):
         verb = "annotate" if "annotate" in cmd else cmd[4]
@@ -122,8 +140,37 @@ class Loop(unittest.TestCase):
         self.assert_failed("did not become healthy")
 
     def test_unreadable_history_is_a_failure(self):
-        with mock.patch("healer.kubectl_json", side_effect=OSError("no kubectl")):
+        # Readable for the three checks, then gone when it is time to roll back.
+        answers = [self.get("ns", "deploy,rs")] * 3 + [OSError("no kubectl")]
+        with mock.patch("healer.kubectl_json", side_effect=answers):
             self.assert_failed("no kubectl")
+
+    def ship(self, name):
+        self.current += 1
+        self.sets.append(rs(name, self.current))
+
+    def test_a_fix_is_not_blamed_for_the_old_pods(self):
+        self.ratio = BAD
+        self.ticks(2)
+        self.ship("fix")
+        self.assertEqual(self.ticks(6), [])
+        self.assertEqual(self.commands, [])
+
+    def test_a_new_release_starts_its_own_count(self):
+        self.ratio = BAD
+        self.ticks(2)
+        self.ship("worse")
+        self.failing_release = "worse"
+        self.assertEqual(self.ticks(2), [])
+        [event] = self.ticks(1)
+        self.assertEqual(event["detection_seconds"], 10.0)
+
+    def test_unknown_release_means_no_action(self):
+        self.ratio = BAD
+        with mock.patch("healer.kubectl_json", side_effect=OSError("api down")):
+            self.assertEqual(self.ticks(5), [])
+        self.assertEqual(self.commands, [])
+        self.assertIn("api down", self.output)
 
     def test_still_failing_after_rollback_is_not_confirmed(self):
         self.heals = False
@@ -136,6 +183,21 @@ class Loop(unittest.TestCase):
         self.ratio = BAD
         [event] = self.ticks(3)
         self.assertEqual((event["event"], self.commands), ("rollback_dry_run", []))
+
+    def test_a_slow_check_does_not_delay_the_next_one(self):
+        def slow_tick():
+            self.now += 2
+        self.healer.tick = slow_tick
+        with mock.patch("healer.time.sleep", side_effect=KeyboardInterrupt) as sleep, \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            self.healer.run_forever()
+        sleep.assert_called_once_with(3)
+
+    def test_missing_deployment_means_no_action(self):
+        self.ratio = BAD
+        self.healer.a.deployment = "typo"
+        self.assertEqual(self.ticks(5), [])
+        self.assertIn("no Deployment typo", self.output)
 
     def test_cooldown_blocks_a_second_rollback(self):
         self.ratio = BAD

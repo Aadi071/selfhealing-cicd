@@ -9,7 +9,8 @@ started failing under real traffic. Rollback is triggered by a production signal
 not by pipeline state.
 
 Loop:
-  1. Query Prometheus for the app's 5xx ratio (and request rate, to ignore idle).
+  1. Query Prometheus for the 5xx ratio of the release that is deployed now (and
+     its request rate, to ignore idle). Pods of older releases don't count.
   2. If the ratio stays above the threshold for N consecutive checks, the deploy
      is judged bad.
   3. `kubectl rollout undo` -> revert to the newest revision that was not itself
@@ -44,7 +45,11 @@ REVISION = "deployment.kubernetes.io/revision"
 ROLLED_BACK = "selfhealing-cicd/rolled-back-at"
 
 
-class PromError(Exception):
+class NoSignal(Exception):
+    """The current release can't be judged right now, so don't act."""
+
+
+class PromError(NoSignal):
     """Prometheus could not answer. Different from "it answered: no data"."""
 
 
@@ -99,16 +104,20 @@ def pick_revision(deployment: dict, replicasets: list):
     return current, best
 
 
+def current_release(deployment: dict, replicasets: list):
+    """Return the pod-template-hash of the release the Deployment points at now,
+    or None. Kubernetes puts it on every pod, and Prometheus copies pod labels."""
+    name, _ = pick_revision(deployment, replicasets)
+    for rs in replicasets:
+        if rs["metadata"]["name"] == name:
+            return rs["metadata"].get("labels", {}).get("pod-template-hash")
+    return None
+
+
 class Healer:
     def __init__(self, a):
         self.a = a
-        ns, win = a.namespace, a.window
-        # Scope everything to the target app by namespace label (Prometheus adds it).
-        self.err_ratio_expr = (
-            f'sum(rate(http_requests_total{{namespace="{ns}",status=~"5.."}}[{win}])) '
-            f'/ clamp_min(sum(rate(http_requests_total{{namespace="{ns}"}}[{win}])), 0.001)'
-        )
-        self.req_rate_expr = f'sum(rate(http_requests_total{{namespace="{ns}"}}[{win}]))'
+        self.release = None  # the release the breaches below belong to
         self.breaches = 0
         self.first_breach_at = None
         self.cooldown_until = 0.0
@@ -143,9 +152,7 @@ class Healer:
         """Roll back and wait for healthy pods. Returns None, or why it failed."""
         a = self.a
         try:
-            deployment = kubectl_json(a.namespace, f"deploy/{a.deployment}")
-            replicasets = kubectl_json(a.namespace, "rs")["items"]
-            bad, revision = pick_revision(deployment, replicasets)
+            bad, revision = pick_revision(*self._rollout())
         except (subprocess.SubprocessError, OSError, ValueError, KeyError) as e:
             return f"could not read the rollout history: {getattr(e, 'stderr', None) or e}".strip()
         if revision is None:
@@ -168,16 +175,37 @@ class Healer:
             return f"revision {revision} did not become healthy in time"
         return None
 
+    def _rollout(self):
+        """Return (Deployment, ReplicaSets). One call, because this runs every check
+        and starting kubectl takes about half a second."""
+        items = kubectl_json(self.a.namespace, "deploy,rs")["items"]
+        for item in items:
+            if item["kind"] == "Deployment" and item["metadata"]["name"] == self.a.deployment:
+                return item, [i for i in items if i["kind"] == "ReplicaSet"]
+        raise ValueError(f"there is no Deployment {self.a.deployment}")
+
     def _reset(self):
         self.breaches = 0
         self.first_breach_at = None
 
     def _signal(self):
-        """Return (request rate, 5xx ratio). A 5xx query with no data while there
-        is traffic means nothing is failing, so it counts as 0."""
-        url = self.a.prom_url
-        rps = prom_query(url, self.req_rate_expr) or 0.0
-        return rps, prom_query(url, self.err_ratio_expr) or 0.0
+        """Return (release, request rate, 5xx ratio) of the current release only.
+        A 5xx query with no data while there is traffic means nothing is failing,
+        so it counts as 0."""
+        a = self.a
+        try:
+            release = current_release(*self._rollout())
+        except (subprocess.SubprocessError, OSError, ValueError, KeyError) as e:
+            raise NoSignal("could not read the current release: "
+                           f"{getattr(e, 'stderr', None) or e}".strip()) from e
+        if not release:
+            raise NoSignal("the Deployment has no current ReplicaSet yet")
+        app = f'namespace="{a.namespace}",pod_template_hash="{release}"'
+        errors = f'sum(rate(http_requests_total{{{app},status=~"5.."}}[{a.window}]))'
+        total = f'sum(rate(http_requests_total{{{app}}}[{a.window}]))'
+        rps = prom_query(a.prom_url, total) or 0.0
+        ratio = prom_query(a.prom_url, f"{errors} / clamp_min({total}, 0.001)") or 0.0
+        return release, rps, ratio
 
     def _confirm_recovered(self, timeout=60):
         """Did live traffic go back under the threshold? Does not affect MTTR.
@@ -185,10 +213,10 @@ class Healer:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                rps, ratio = self._signal()
+                _, rps, ratio = self._signal()
                 if rps >= self.a.min_rps and ratio <= self.a.threshold:
                     return True
-            except PromError:
+            except NoSignal:
                 pass
             time.sleep(self.a.interval)
         log("note: pods are healthy, but live traffic did not confirm the recovery")
@@ -199,11 +227,20 @@ class Healer:
         if time.monotonic() < self.cooldown_until:
             return
         try:
-            req_rate, ratio = self._signal()
+            release, req_rate, ratio = self._signal()
         except PromError as e:
             log(f"WARN prometheus query failed: {e}")
             self._reset()  # no signal — don't act on it
             return
+        except NoSignal as e:
+            log(f"WARN {e}")
+            self._reset()
+            return
+        if release != self.release:
+            if self.breaches:
+                log("a different release is live now — starting its count from zero")
+            self._reset()
+            self.release = release
         if req_rate < a.min_rps:
             # No meaningful traffic — a ratio computed on noise is not a signal.
             self._reset()
@@ -228,11 +265,13 @@ class Healer:
             f"need {a.breaches} consecutive breaches, interval={a.interval}s"
             + (" [DRY-RUN]" if a.dry_run else ""))
         while True:
+            started = time.monotonic()
             try:
                 self.tick()
             except Exception as e:
                 log(f"ERROR in loop: {e}")
-            time.sleep(a.interval)
+            # The check itself takes time; without this it would slow detection.
+            time.sleep(max(0.0, a.interval - (time.monotonic() - started)))
 
 
 def env(k, d):

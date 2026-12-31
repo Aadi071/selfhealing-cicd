@@ -14,8 +14,9 @@ telemetry back to an automatic rollback.
 
 ## How it decides
 
-Every few seconds it asks Prometheus for the app's 5xx ratio (scoped by
-namespace), and ignores the app when there's no real traffic. If the ratio stays
+Every few seconds it asks Prometheus for the 5xx ratio of the release that is
+deployed now, and ignores it when there's no real traffic. Errors from pods of older
+releases don't count, and a new release starts with a clean count. If the ratio stays
 above the threshold for N **consecutive** checks (debounce, so one blip doesn't
 trigger it), it runs `kubectl rollout undo`, waits for the replacement to become
 healthy, reports MTTR, then checks that live traffic agrees (`signal_confirmed`).
@@ -77,9 +78,10 @@ security talking point). The quickstart builds the image locally; CI does not bu
 - `rollout undo` reverts to the previous ReplicaSet, so there must be a prior
   good revision. If a *first* deploy is bad, the pipeline smoke test (P2) is the
   net that catches it — the two layers are complementary by design.
-- The error ratio covers every pod in the namespace over the last 30s, not one
-  revision. A fix shipped by hand while the app is failing can be judged on the
-  old pods' errors for that long.
+- It tells releases apart by the `pod-template-hash` label, which Kubernetes puts on
+  every pod. Prometheus has to copy it to the metrics as `pod_template_hash`
+  (`labelmap` in `k8s/observability/files/prometheus.yml`). Without it the healer sees
+  no traffic and does nothing.
 - It does not check how old the deploy is. If a dependency breaks days later, it
   still rolls back, which won't help.
 - The controller reacts to symptoms (error rate), not root cause. That's correct
