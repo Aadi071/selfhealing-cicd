@@ -40,6 +40,8 @@ spec:
               value: "3"
             - name: COOLDOWN
               value: "60"
+            - name: MAX_AGE # seconds; older releases are reported, not rolled back
+              value: "3600"
             - name: HOME
               value: /tmp # kubectl writes its discovery cache under $HOME
           resources:

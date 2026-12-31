@@ -17,6 +17,8 @@ Loop:
      rolled back, wait for it to become healthy, and report MTTR (time from first
      breach to healthy again). If there is no such revision, or kubectl fails,
      say so and report `rollback_failed` instead.
+     A release older than --max-age is left alone: it worked for that long, so
+     the cause is probably elsewhere. That is reported as `rollback_skipped`.
   4. Cool down so the now-healthy previous version isn't immediately re-judged.
 
 Pure stdlib + kubectl. Runs locally against a port-forwarded Prometheus during
@@ -105,19 +107,25 @@ def pick_revision(deployment: dict, replicasets: list):
 
 
 def current_release(deployment: dict, replicasets: list):
-    """Return the pod-template-hash of the release the Deployment points at now,
-    or None. Kubernetes puts it on every pod, and Prometheus copies pod labels."""
+    """Return (pod-template-hash, creation time) of the release the Deployment
+    points at now, or (None, None). Kubernetes puts the hash on every pod, and
+    Prometheus copies pod labels. The time is when this version first shipped:
+    going back to an old version does not make it new again."""
     name, _ = pick_revision(deployment, replicasets)
     for rs in replicasets:
         if rs["metadata"]["name"] == name:
-            return rs["metadata"].get("labels", {}).get("pod-template-hash")
-    return None
+            meta = rs["metadata"]
+            created = datetime.strptime(meta["creationTimestamp"], "%Y-%m-%dT%H:%M:%SZ")
+            return (meta.get("labels", {}).get("pod-template-hash"),
+                    created.replace(tzinfo=timezone.utc))
+    return None, None
 
 
 class Healer:
     def __init__(self, a):
         self.a = a
         self.release = None  # the release the breaches below belong to
+        self.shipped_at = None
         self.breaches = 0
         self.first_breach_at = None
         self.cooldown_until = 0.0
@@ -147,6 +155,17 @@ class Healer:
         print(json.dumps(event), flush=True)
         self._reset()
         self.cooldown_until = time.monotonic() + a.cooldown
+
+    def _age(self):
+        return (datetime.now(timezone.utc) - self.shipped_at).total_seconds()
+
+    def skip(self):
+        a = self.a
+        reason = (f"this release is {self._age() / 60:.0f} minutes old "
+                  f"(limit {a.max_age / 60:.0f}), so it is probably not the cause")
+        log(f"NOT ROLLING BACK: {reason}. The app is failing and needs a person.")
+        print(json.dumps({"event": "rollback_skipped", "namespace": a.namespace,
+                          "deployment": a.deployment, "reason": reason}), flush=True)
 
     def _undo(self):
         """Roll back and wait for healthy pods. Returns None, or why it failed."""
@@ -194,7 +213,7 @@ class Healer:
         so it counts as 0."""
         a = self.a
         try:
-            release = current_release(*self._rollout())
+            release, self.shipped_at = current_release(*self._rollout())
         except (subprocess.SubprocessError, OSError, ValueError, KeyError) as e:
             raise NoSignal("could not read the current release: "
                            f"{getattr(e, 'stderr', None) or e}".strip()) from e
@@ -246,13 +265,18 @@ class Healer:
             self._reset()
             return
         if ratio > a.threshold:
+            if self.breaches >= a.breaches:
+                return  # skipped and reported; wait for it to recover or be replaced
             if self.breaches == 0:
                 self.first_breach_at = time.monotonic()
             self.breaches += 1
             log(f"error ratio {ratio:.1%} > {a.threshold:.0%} "
                 f"(breach {self.breaches}/{a.breaches}, rps={req_rate:.1f})")
             if self.breaches >= a.breaches:
-                self.rollback()
+                if a.max_age and self._age() > a.max_age:
+                    self.skip()
+                else:
+                    self.rollback()
         else:
             if self.breaches:
                 log(f"error ratio {ratio:.1%} back under threshold — resetting")
@@ -292,6 +316,9 @@ def main(argv=None):
                    help="consecutive breaching checks before rollback")
     p.add_argument("--cooldown", type=float, default=float(env("COOLDOWN", "60")),
                    help="seconds to wait after a rollback before judging again")
+    p.add_argument("--max-age", type=float, default=float(env("MAX_AGE", "3600")),
+                   help="only roll back releases that first shipped at most this many "
+                        "seconds ago (0 = no limit)")
     p.add_argument("--min-rps", type=float, default=float(env("MIN_RPS", "0.2")),
                    help="ignore error ratio below this request rate (idle app)")
     p.add_argument("--dry-run", action="store_true", default=env("DRY_RUN", "") == "true")

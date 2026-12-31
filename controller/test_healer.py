@@ -4,6 +4,7 @@ import io
 import json
 import types
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import healer
@@ -11,12 +12,14 @@ import healer
 GOOD, BAD = 0.0, 0.9
 
 
-def rs(name, revision, rolled_back=False, owner="uid-1"):
+def rs(name, revision, rolled_back=False, owner="uid-1", age=60):
+    created = datetime.now(timezone.utc) - timedelta(seconds=age)
     notes = {healer.REVISION: str(revision)}
     if rolled_back:
         notes[healer.ROLLED_BACK] = "2026-01-01T00:00:00Z"
     return {"kind": "ReplicaSet",
             "metadata": {"name": name, "annotations": notes,
+                         "creationTimestamp": f"{created:%Y-%m-%dT%H:%M:%SZ}",
                          "labels": {"pod-template-hash": f"hash-{name}"},
                          "ownerReferences": [{"uid": owner}]}}
 
@@ -46,10 +49,12 @@ class PickRevision(unittest.TestCase):
 
 class CurrentRelease(unittest.TestCase):
     def test_is_the_hash_of_the_newest_revision(self):
-        self.assertEqual(healer.current_release(deployment(2), [rs("a", 1), rs("b", 2)]), "hash-b")
+        release, created = healer.current_release(deployment(2), [rs("a", 1), rs("b", 2, age=0)])
+        self.assertEqual(release, "hash-b")
+        self.assertLess(datetime.now(timezone.utc) - created, timedelta(seconds=30))
 
     def test_no_replicaset_yet(self):
-        self.assertIsNone(healer.current_release(deployment(2), [rs("a", 1)]))
+        self.assertEqual(healer.current_release(deployment(2), [rs("a", 1)]), (None, None))
 
 
 class Loop(unittest.TestCase):
@@ -66,7 +71,7 @@ class Loop(unittest.TestCase):
         self.commands = []
         self.healer = healer.Healer(types.SimpleNamespace(
             namespace="ns", deployment="app", window="30s", prom_url="http://prom",
-            threshold=0.2, breaches=3, interval=5, cooldown=60, min_rps=0.2, dry_run=False))
+            threshold=0.2, breaches=3, interval=5, cooldown=60, max_age=3600, min_rps=0.2, dry_run=False))
         for target, fake in {
             "healer.prom_query": self.query, "healer.run": self.run_cmd,
             "healer.kubectl_json": self.get, "healer.time.monotonic": lambda: self.now,
@@ -164,6 +169,33 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.ticks(2), [])
         [event] = self.ticks(1)
         self.assertEqual(event["detection_seconds"], 10.0)
+
+    def test_an_old_release_is_reported_once_and_left_alone(self):
+        self.sets = [rs("good", 1), rs("bad", 2, age=7200)]
+        self.ratio = BAD
+        [event] = self.ticks(30)
+        self.assertEqual((event["event"], self.commands), ("rollback_skipped", []))
+        self.assertIn("120 minutes old", event["reason"])
+        self.ratio = GOOD
+        self.ticks(1)
+        self.ratio = BAD
+        self.assertEqual(len(self.ticks(3)), 1)  # a new incident is reported again
+
+    def test_a_new_release_after_a_skip_is_still_rolled_back(self):
+        self.sets = [rs("good", 1), rs("bad", 2, age=7200)]
+        self.ratio = BAD
+        self.ticks(3)
+        self.ship("worse")
+        self.failing_release = "worse"
+        [event] = self.ticks(3)
+        self.assertEqual(event["event"], "rollback_complete")
+
+    def test_zero_means_no_age_limit(self):
+        self.healer.a.max_age = 0
+        self.sets = [rs("good", 1), rs("bad", 2, age=7200)]
+        self.ratio = BAD
+        [event] = self.ticks(3)
+        self.assertEqual(event["event"], "rollback_complete")
 
     def test_unknown_release_means_no_action(self):
         self.ratio = BAD

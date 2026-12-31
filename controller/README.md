@@ -25,6 +25,12 @@ It goes back to the newest revision that was not itself rolled back. Each
 ReplicaSet it moves away from gets a `selfhealing-cicd/rolled-back-at` annotation,
 because a plain `rollout undo` right after a rollback returns to the bad release.
 
+It only rolls back a release that first shipped within the last hour (`--max-age`). An
+older one worked for that long, so the cause is probably elsewhere, such as a broken
+dependency. The healer then logs `NOT ROLLING BACK` once and changes nothing. Going back
+to an old version does not make it new again, so an outage can't push the app back
+through version after version.
+
 If there is no such revision, or `kubectl` fails, or the pods never get healthy, it
 logs `ROLLBACK FAILED` with the reason and reports no MTTR.
 
@@ -40,7 +46,7 @@ logs `ROLLBACK FAILED` with the reason and reports no MTTR.
 
 Key config (flags or env): `--threshold` (default 20%), `--window` (30s),
 `--breaches` (3 consecutive), `--interval` (5s), `--cooldown` (60s after a
-rollback), `--min-rps` (ignore idle).
+rollback), `--max-age` (3600s, 0 = no limit), `--min-rps` (ignore idle).
 
 ## Run it in the dev loop (local, now)
 
@@ -82,7 +88,8 @@ security talking point). The quickstart builds the image locally; CI does not bu
   every pod. Prometheus has to copy it to the metrics as `pod_template_hash`
   (`labelmap` in `k8s/observability/files/prometheus.yml`). Without it the healer sees
   no traffic and does nothing.
-- It does not check how old the deploy is. If a dependency breaks days later, it
-  still rolls back, which won't help.
+- Age is only a hint. A bug that takes longer than `--max-age` to show, such as a slow
+  memory leak, is reported but not rolled back. A dependency that breaks right after a
+  deploy still causes a rollback, which won't help.
 - The controller reacts to symptoms (error rate), not root cause. That's correct
   for a safety mechanism: restore service first, diagnose after.
