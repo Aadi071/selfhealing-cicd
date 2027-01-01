@@ -48,6 +48,13 @@ It ships a new version, waits until it is green, sends it traffic, breaks it, an
 times how long users see errors. To follow the controller's side of it:
 `kubectl -n canary logs deploy/healer -f`.
 
+A version that is broken from the start is stopped while most users are still on the old
+one:
+
+```bash
+./scripts/test-canary.sh         # Windows: .\scripts\test-canary.ps1
+```
+
 Tear it all down with `./teardown.sh` (or `.\teardown.ps1`). Nothing persists
 outside the kind cluster.
 
@@ -62,7 +69,7 @@ outside the kind cluster.
 | `k8s/observability/` | Standalone Prometheus + Grafana (resource-limited), dashboard, deploy annotations. |
 | `.github/workflows/` | Reusable deploy pipeline: build → GHCR → apply → rollout status. |
 | `controller/` | ★ Self-healing controller — watches Prometheus, rolls back on breach. |
-| `scripts/` | Smoke test, and the MTTR stopwatch: green → broken → rolled back → healthy. |
+| `scripts/` | Smoke test, canary test, and the MTTR stopwatch: green → broken → rolled back → healthy. |
 | `docs/` | Setup guides for the local demo and the public box. |
 
 ---
@@ -80,10 +87,10 @@ outside the kind cluster.
 
 ## The one number that matters
 
-**Users see errors for 28 seconds on average** (5 runs, 27 to 30s) when a release
+**Users see errors for 34 seconds on average** (5 runs, 29 to 40s) when a release
 goes bad after it was already green. Nobody touches anything.
 
-Measured on 2026-12-30 on a local kind cluster, from the first failed request to the
+Measured on 2027-01-01 on a local kind cluster, from the first failed request to the
 last one, with every pod of the new release broken at once. The healer checks every
 5s and wants 3 bad checks in a row before it acts. Measure it yourself with
 `./scripts/measure-mttr.sh 5`.

@@ -41,7 +41,7 @@ if ($Fault) {
 }
 
 Write-Host "==> waiting for rollout" -ForegroundColor Cyan
-kubectl -n canary rollout status deploy/canary-app --timeout=120s
+kubectl -n canary rollout status deploy/canary-app --timeout=240s
 
 Write-Host "`nDone. Try it (in a second terminal, after starting a port-forward):" -ForegroundColor Green
 Write-Host "  kubectl -n canary port-forward svc/canary-app 8080:80"

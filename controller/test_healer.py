@@ -24,8 +24,8 @@ def rs(name, revision, rolled_back=False, owner="uid-1", age=60):
                          "ownerReferences": [{"uid": owner}]}}
 
 
-def deployment(revision):
-    return {"kind": "Deployment",
+def deployment(revision, wait=0):
+    return {"kind": "Deployment", "spec": {"minReadySeconds": wait},
             "metadata": {"name": "app", "uid": "uid-1",
                          "annotations": {healer.REVISION: str(revision)}}}
 
@@ -64,6 +64,7 @@ class Loop(unittest.TestCase):
         self.now = 1000.0
         self.rps, self.ratio = 5.0, GOOD
         self.sets = [rs("good", 1), rs("bad", 2)]
+        self.wait = 0              # minReadySeconds of the Deployment
         self.current = 2           # revision the Deployment points at
         self.failing_release = "bad"  # whose pods self.ratio describes; others are fine
         self.failing = ()          # kubectl verbs that exit non-zero
@@ -94,10 +95,10 @@ class Loop(unittest.TestCase):
         return self.ratio if mine or "pod_template_hash" not in expr else GOOD
 
     def get(self, _ns, _what):
-        return {"items": [deployment(self.current), *self.sets]}
+        return {"items": [deployment(self.current, self.wait), *self.sets]}
 
     def run_cmd(self, cmd):
-        verb = "annotate" if "annotate" in cmd else cmd[4]
+        verb = cmd[4] if cmd[3] == "rollout" else cmd[3]
         self.commands.append(cmd)
         if verb in self.failing:
             return 1
@@ -130,6 +131,30 @@ class Loop(unittest.TestCase):
         self.assertIn(reason, event["reason"])
         self.assertNotIn("mttr_seconds", event)
         self.assertNotIn("RECOVERED", self.output)
+
+    def steps(self):
+        return [json.loads(c[-1])["spec"]["minReadySeconds"] if c[3] == "patch"
+                else c[4] if c[3] == "rollout" else c[3] for c in self.commands]
+
+    def test_canary_wait_is_off_during_the_rollback_only(self):
+        self.wait, self.ratio = 45, BAD
+        self.ticks(3)
+        self.assertEqual(self.steps(), ["undo", 0, "annotate", "status", 45])
+
+    def test_canary_wait_comes_back_after_a_failed_rollback(self):
+        self.wait, self.failing = 45, ("status",)
+        self.assert_failed("did not become healthy")
+        self.assertEqual(self.steps()[-1], 45)
+
+    def test_a_failed_undo_leaves_the_canary_wait_alone(self):
+        self.wait, self.failing = 45, ("undo",)
+        self.assert_failed("undo failed")
+        self.assertEqual(self.steps(), ["undo"])
+
+    def test_a_failed_patch_does_not_stop_the_rollback(self):
+        self.wait, self.failing, self.ratio = 45, ("patch",), BAD
+        [event] = self.ticks(3)
+        self.assertEqual(event["event"], "rollback_complete")
 
     def test_no_earlier_revision_is_a_failure(self):
         self.sets = [rs("bad", 2)]

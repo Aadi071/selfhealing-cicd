@@ -26,6 +26,9 @@ k8s/
   broken new pod that never goes Ready simply never receives traffic; the old
   pods keep serving. This is half of "self-healing" — the deploy can't hurt you
   if it can't take traffic.
+- **`minReadySeconds: 45`** — canary stages. A new version gets its pods one at a
+  time, so with 2 replicas about 1 in 3 requests reach it at first. The self-healing
+  controller can stop it there. More replicas make the first share smaller.
 - **Liveness ≠ readiness.** Liveness (`/healthz`) only asks "is the process
   alive?" and stays green even when the app is faulted — so a bad deploy is
   *detected and rolled back*, not silently restarted into hiding. Readiness

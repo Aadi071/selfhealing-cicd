@@ -107,7 +107,7 @@ jobs:
       # silently "succeeding".
       - name: Wait for rollout
         if: steps.guard.outputs.ready == 'true'
-        run: kubectl -n canary rollout status deploy/canary-app --timeout=120s
+        run: kubectl -n canary rollout status deploy/canary-app --timeout=240s # 45s per pod, see minReadySeconds
 
       # Rollout succeeding is NOT enough — a FAULT_MODE pod passes its probes and
       # goes Ready while serving 500s. The smoke test actually hits /work and is
@@ -123,16 +123,34 @@ jobs:
           kill $PF 2>/dev/null || true
           exit $rc
 
+      # The self-healing controller can roll back halfway. The rollout and the smoke
+      # test then succeed on the OLD version, so make sure ours is the one live.
+      - name: Is the new version still live?
+        if: steps.guard.outputs.ready == 'true'
+        run: |
+          live=$(kubectl -n canary get deploy canary-app -o jsonpath='{.spec.template.spec.containers[0].image}')
+          if [ "$live" != "$IMAGE:$VERSION" ]; then
+            echo "::error::$IMAGE:$VERSION was rolled back by the self-healing controller. Live now: $live"
+            exit 1
+          fi
+
       # If ANY step above failed (rollout stalled OR smoke failed), roll back to
       # the last-good ReplicaSet and end the job red. This is PIPELINE rollback —
       # the deploy-time safety net. (Post-green production rollback is P4.)
       - name: Roll back on failure
         if: failure() && steps.apply.outcome == 'success'
         run: |
+          live=$(kubectl -n canary get deploy canary-app -o jsonpath='{.spec.template.spec.containers[0].image}')
+          if [ "$live" != "$IMAGE:$VERSION" ]; then
+            echo "Already rolled back. A second undo would return to the bad version."
+            exit 1
+          fi
           echo "Deploy failed — rolling back to previous revision."
           rev=$(kubectl -n canary get deploy canary-app -o json | jq -r '.metadata.annotations["deployment.kubernetes.io/revision"]')
           bad=$(kubectl -n canary get rs -l app.kubernetes.io/name=app -o json | jq -r --arg rev "$rev" '.items[] | select(.metadata.annotations["deployment.kubernetes.io/revision"] == $rev) | .metadata.name')
           kubectl -n canary rollout undo deploy/canary-app
+          # Don't wait 45s per pod to go back. The next apply turns the wait on again.
+          kubectl -n canary patch deploy/canary-app --type=merge -p '{"spec":{"minReadySeconds":0}}'
           # Tell the self-healing controller never to go back to this one.
           kubectl -n canary annotate "rs/$bad" --overwrite "selfhealing-cicd/rolled-back-at=$(date -u +%FT%TZ)"
           kubectl -n canary rollout status deploy/canary-app --timeout=120s

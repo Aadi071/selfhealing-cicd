@@ -31,6 +31,11 @@ dependency. The healer then logs `NOT ROLLING BACK` once and changes nothing. Go
 to an old version does not make it new again, so an outage can't push the app back
 through version after version.
 
+A new version gets its pods one at a time, 45s apart (`minReadySeconds` in
+`k8s/base/deployment.yaml`). The healer judges it from the first pod on, so it can stop a
+bad version while most users are still on the old one. Right after the undo it sets that
+wait to 0, so that going back is fast, and restores it when the rollback ends.
+
 If there is no such revision, or `kubectl` fails, or the pods never get healthy, it
 logs `ROLLBACK FAILED` with the reason and reports no MTTR.
 
@@ -88,6 +93,12 @@ security talking point). The quickstart builds the image locally; CI does not bu
   every pod. Prometheus has to copy it to the metrics as `pod_template_hash`
   (`labelmap` in `k8s/observability/files/prometheus.yml`). Without it the healer sees
   no traffic and does nothing.
+- Canary stages stop only when the healer sees errors. If the healer or Prometheus is
+  down, or the app has almost no traffic, a bad version still reaches everyone.
+- For a minute after a rollback (`COOLDOWN`) the healer judges nothing. A second bad
+  version shipped in that minute gets further: about 2 in 3 requests in our test.
+- If the healer is killed during a rollback, the canary wait can stay at 0 until the next
+  `kubectl apply`.
 - Age is only a hint. A bug that takes longer than `--max-age` to show, such as a slow
   memory leak, is reported but not rolled back. A dependency that breaks right after a
   deploy still causes a rollback, which won't help.

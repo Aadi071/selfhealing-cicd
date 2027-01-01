@@ -42,7 +42,7 @@ for run in $(seq 1 "$RUNS"); do
   fi
   echo "=== run $run/$RUNS"
   k set env deploy/canary-app "VERSION=run-$(date +%s)" > /dev/null
-  k rollout status deploy/canary-app --timeout=120s > /dev/null
+  k rollout status deploy/canary-app --timeout=240s > /dev/null
   echo "new version is green"
 
   : > "$log"

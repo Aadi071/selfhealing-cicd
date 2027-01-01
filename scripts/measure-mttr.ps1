@@ -33,7 +33,7 @@ for ($run = 1; $run -le $Iterations; $run++) {
   }
   Write-Host "=== run $run/$Iterations" -ForegroundColor Cyan
   kubectl -n canary set env deploy/canary-app "VERSION=run-$(Get-Date -Format yyyyMMddHHmmss)" | Out-Null
-  kubectl -n canary rollout status deploy/canary-app --timeout=120s | Out-Null
+  kubectl -n canary rollout status deploy/canary-app --timeout=240s | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "The new version did not become ready." }
   Write-Host "new version is green"
 

@@ -49,7 +49,7 @@ Say "deploying the self-healing controller (in-cluster)"
 Say "waiting for everything to be ready"
 foreach ($d in @("canary/canary-app", "canary/healer", "monitoring/prometheus", "monitoring/grafana")) {
   $ns, $name = $d -split "/"
-  kubectl -n $ns rollout status "deploy/$name" --timeout=180s
+  kubectl -n $ns rollout status "deploy/$name" --timeout=240s
   if ($LASTEXITCODE -ne 0) { throw "$d did not become ready. Look at: kubectl -n $ns get pods" }
 }
 

@@ -47,7 +47,7 @@ kubectl kustomize "$ROOT/k8s/controller" \
   | sed 's#ghcr.io/aadi071/healer:dev#healer:dev#' | kubectl apply -f -
 
 say "waiting for everything to be ready"
-kubectl -n canary     rollout status deploy/canary-app --timeout=150s
+kubectl -n canary     rollout status deploy/canary-app --timeout=240s
 kubectl -n canary     rollout status deploy/healer     --timeout=150s
 kubectl -n monitoring rollout status deploy/prometheus --timeout=180s
 kubectl -n monitoring rollout status deploy/grafana    --timeout=180s

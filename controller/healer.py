@@ -171,7 +171,8 @@ class Healer:
         """Roll back and wait for healthy pods. Returns None, or why it failed."""
         a = self.a
         try:
-            bad, revision = pick_revision(*self._rollout())
+            deployment, replicasets = self._rollout()
+            bad, revision = pick_revision(deployment, replicasets)
         except (subprocess.SubprocessError, OSError, ValueError, KeyError) as e:
             return f"could not read the rollout history: {getattr(e, 'stderr', None) or e}".strip()
         if revision is None:
@@ -183,6 +184,25 @@ class Healer:
             return None
         if run(undo) != 0:
             return "kubectl rollout undo failed"
+        # A canary wait is for new versions. Going back to a good one must not wait.
+        # Only after the undo: before it, this would speed up the bad release.
+        wait = deployment.get("spec", {}).get("minReadySeconds", 0)
+        if not wait:
+            return self._finish_undo(bad, revision)
+        self._set_wait(0)
+        try:
+            return self._finish_undo(bad, revision)
+        finally:
+            self._set_wait(wait)
+
+    def _set_wait(self, seconds):
+        patch = json.dumps({"spec": {"minReadySeconds": seconds}})
+        if run(["kubectl", "-n", self.a.namespace, "patch", f"deploy/{self.a.deployment}",
+                "--type=merge", "-p", patch]) != 0:
+            log(f"WARN could not set minReadySeconds to {seconds}")
+
+    def _finish_undo(self, bad, revision):
+        a = self.a
         if bad and run(["kubectl", "-n", a.namespace, "annotate", f"rs/{bad}", "--overwrite",
                         f"{ROLLED_BACK}={datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"]) != 0:
             log(f"WARN could not mark rs/{bad} as rolled back; a later rollback may return to it")

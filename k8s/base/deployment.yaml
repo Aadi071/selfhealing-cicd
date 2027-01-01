@@ -2,6 +2,7 @@
 # Every app on the platform conforms to this shape. Overlays (canary, p1, p3)
 # patch only image / name / host / env — never the guarantees encoded here:
 #   - rollout that never drops below full capacity (maxUnavailable: 0)
+#   - canary stages: a new version gets its pods one at a time, 45s apart
 #   - a real readiness-vs-liveness split
 #   - locked-down securityContext
 #   - graceful shutdown window
@@ -17,6 +18,10 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: app
+  # CANARY: a new pod must serve for this long before the next one is swapped, which
+  # gives the self-healing controller time to judge the release while only some users
+  # get it. The controller turns this off while it rolls back.
+  minReadySeconds: 45
   strategy:
     type: RollingUpdate
     rollingUpdate:
