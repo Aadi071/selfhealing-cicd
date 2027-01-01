@@ -44,10 +44,12 @@ kubectl create namespace canary --dry-run=client -o yaml | kubectl apply -f -
 (kubectl kustomize "$root\k8s\apps\canary") -replace 'ghcr\.io/aadi071/canary:dev', 'canary:dev' | kubectl apply -f -
 
 Say "deploying the self-healing controller (in-cluster)"
+# Earlier versions ran it in the canary namespace. Two healers would both roll back.
+kubectl -n canary delete deploy/healer rolebinding/healer role/healer serviceaccount/healer --ignore-not-found
 (kubectl kustomize "$root\k8s\controller") -replace 'ghcr\.io/aadi071/healer:dev', 'healer:dev' | kubectl apply -f -
 
 Say "waiting for everything to be ready"
-foreach ($d in @("canary/canary-app", "canary/healer", "monitoring/prometheus", "monitoring/grafana")) {
+foreach ($d in @("canary/canary-app", "selfhealing/healer", "monitoring/prometheus", "monitoring/grafana")) {
   $ns, $name = $d -split "/"
   kubectl -n $ns rollout status "deploy/$name" --timeout=240s
   if ($LASTEXITCODE -ne 0) { throw "$d did not become ready. Look at: kubectl -n $ns get pods" }
@@ -60,7 +62,7 @@ Write-Host @"
 ============================================================
 
 Watch the controller:
-  kubectl -n canary logs deploy/healer -f
+  kubectl -n selfhealing logs deploy/healer -f
 
 Open Grafana (anonymous view):
   kubectl -n monitoring port-forward svc/grafana 3000:3000

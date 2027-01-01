@@ -32,7 +32,7 @@ To try a changed controller on the cluster:
 ```sh
 docker build -t healer:dev controller
 kind load docker-image healer:dev --name selfheal
-kubectl -n canary rollout restart deploy/healer
+kubectl -n selfhealing rollout restart deploy/healer
 ```
 
 A bug fix needs a test that fails without it. If you change a script that has both a

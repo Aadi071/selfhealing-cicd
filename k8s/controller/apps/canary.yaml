@@ -1,0 +1,17 @@
+# Lets the healer roll back apps in this namespace. To add an app, copy this file,
+# change the namespace, list it in ../kustomization.yaml, and add the app to APPS in
+# ../deployment.yaml. It lives here and not in the app's overlay because CI applies
+# the overlay, and CI may not grant permissions.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: selfhealing-healer
+  namespace: canary
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: selfhealing-healer
+subjects:
+  - kind: ServiceAccount
+    name: healer
+    namespace: selfhealing

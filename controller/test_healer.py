@@ -2,6 +2,9 @@
 import contextlib
 import io
 import json
+import sys
+import threading
+import time
 import types
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -76,7 +79,7 @@ class Loop(unittest.TestCase):
         for target, fake in {
             "healer.prom_query": self.query, "healer.run": self.run_cmd,
             "healer.kubectl_json": self.get, "healer.time.monotonic": lambda: self.now,
-            "healer.time.sleep": self.sleep,
+            "healer.STOP.wait": self.sleep,
         }.items():
             patch = mock.patch(target, fake)
             patch.start()
@@ -245,7 +248,7 @@ class Loop(unittest.TestCase):
         def slow_tick():
             self.now += 2
         self.healer.tick = slow_tick
-        with mock.patch("healer.time.sleep", side_effect=KeyboardInterrupt) as sleep, \
+        with mock.patch("healer.STOP.wait", side_effect=KeyboardInterrupt) as sleep, \
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
             self.healer.run_forever()
         sleep.assert_called_once_with(3)
@@ -279,6 +282,100 @@ class Loop(unittest.TestCase):
 
     def test_prometheus_outage_resets(self):
         self.assert_resets_breaches("ratio", healer.PromError("down"))
+
+
+class Apps(unittest.TestCase):
+    def test_list(self):
+        self.assertEqual(healer.parse_apps(" a/b, c/d,\n  a/e ,"), [("a", "b"), ("c", "d"), ("a", "e")])
+
+    def test_mistakes_are_refused(self):
+        for text in ("canary", "a/", "/b", "a/b/c", "a/b,a/b", ","):
+            with self.subTest(text), self.assertRaises(ValueError):
+                healer.parse_apps(text)
+
+    def started_with(self, *argv):
+        with mock.patch("healer.watch", return_value=0) as watch, mock.patch("healer.signal.signal"), \
+                mock.patch.dict("healer.os.environ", clear=True):
+            healer.main(list(argv))
+        return watch.call_args[0][1]
+
+    def test_one_app_can_still_use_the_old_settings(self):
+        self.assertEqual(self.started_with("--namespace", "x", "--deployment", "y"), [("x", "y")])
+        self.assertEqual(self.started_with("--apps", "a/b,c/d", "--namespace", "x"), [("a", "b"), ("c", "d")])
+
+
+class Watch(unittest.TestCase):
+    """Real threads, with tick() replaced."""
+
+    def watch(self, tick, apps, until):
+        """Run watch() until `until()` is true, then stop it like SIGTERM does."""
+        deadline = time.monotonic() + 10
+        real_sleep = time.sleep
+
+        def main_sleep(_):
+            if until() or time.monotonic() > deadline:
+                raise SystemExit(0)
+            real_sleep(0.01)
+
+        out = io.StringIO()
+        a = types.SimpleNamespace(namespace="", deployment="", interval=0.01, threshold=0.2,
+                                  breaches=3, window="30s", prom_url="http://prom", dry_run=False)
+        with mock.patch("healer.STOP", threading.Event()), mock.patch.object(healer.Healer, "tick", tick), \
+                mock.patch("healer.time", types.SimpleNamespace(sleep=main_sleep, monotonic=time.monotonic)), \
+                contextlib.redirect_stdout(out):
+            code = healer.watch(a, apps)
+        self.assertLess(time.monotonic(), deadline)
+        return code, out.getvalue()
+
+    def test_a_stuck_app_does_not_block_another_and_is_finished_on_stop(self):
+        release, done, ticks = threading.Event(), [], []
+
+        def tick(h):
+            if h.a.namespace == "stuck":
+                release.wait(10)
+                healer.log("stuck work done")
+                done.append(h.a.deployment)
+            else:
+                ticks.append(h.a.deployment)
+
+        def until():
+            if len(ticks) < 5:
+                return False
+            self.assertEqual(done, [])
+            threading.Timer(0.1, release.set).start()  # ends after we were told to stop
+            return True
+
+        code, out = self.watch(tick, [("stuck", "one"), ("fine", "two")], until)
+        self.assertEqual((code, done), (0, ["one"]))
+        self.assertIn("stuck/one: stuck work done", out)
+
+    def test_an_error_in_one_app_stays_there(self):
+        ticks = []
+
+        def tick(h):
+            if h.a.deployment == "broken":
+                raise RuntimeError("boom")
+            ticks.append(1)
+
+        _, out = self.watch(tick, [("a", "broken"), ("b", "ok")], lambda: len(ticks) > 5)
+        self.assertIn("a/broken: ERROR in loop: boom", out)
+
+    def test_a_dead_loop_stops_the_healer(self):
+        def tick(h):
+            if h.a.deployment == "dead":
+                raise SystemExit  # ends the thread without an error
+        code, out = self.watch(tick, [("a", "dead"), ("b", "ok")], lambda: False)
+        self.assertEqual(code, 1)
+        self.assertIn("no longer watched", out)
+
+
+class Run(unittest.TestCase):
+    def test_returns_the_exit_code_and_logs_the_output(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = healer.run([sys.executable, "-c", "import sys; print('hi', file=sys.stderr); sys.exit(3)"])
+        self.assertEqual(code, 3)
+        self.assertRegex(out.getvalue(), r"(?m)^\[.*\]     hi$")
 
 
 if __name__ == "__main__":

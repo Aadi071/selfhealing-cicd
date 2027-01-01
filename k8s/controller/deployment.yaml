@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: healer
-  namespace: canary
+  namespace: selfhealing
   labels:
     app.kubernetes.io/name: healer
     app.kubernetes.io/part-of: selfhealing-cicd
@@ -19,6 +19,8 @@ spec:
         app.kubernetes.io/name: healer
     spec:
       serviceAccountName: healer
+      # A rollback that already started is finished before the healer stops.
+      terminationGracePeriodSeconds: 150
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -28,10 +30,8 @@ spec:
           env:
             - name: PROM_URL
               value: http://prometheus.monitoring.svc.cluster.local:9090
-            - name: NAMESPACE
-              value: canary
-            - name: DEPLOYMENT
-              value: canary-app
+            - name: APPS # namespace/deployment, separated by commas; see apps/
+              value: canary/canary-app
             - name: THRESHOLD
               value: "0.20"
             - name: WINDOW
@@ -49,7 +49,7 @@ spec:
               cpu: 25m
               memory: 32Mi
             limits:
-              memory: 64Mi
+              memory: 192Mi # measured peak: 43Mi for 2 apps, 155Mi for 10
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true # so give kubectl a writable /tmp below

@@ -15,7 +15,7 @@ On macOS / Linux: `./quickstart.sh` and `./scripts/measure-mttr.sh 5`.
 
 - The script ships a new version, waits until it is green, and sends it traffic.
 - It breaks every pod at runtime (`/fault/on`).
-- The healer's log (`kubectl -n canary logs deploy/healer -f`) shows
+- The healer's log (`kubectl -n selfhealing logs deploy/healer -f`) shows
   `breach 1/3 -> 2/3 -> 3/3`, `BREACH SUSTAINED`, the rollback, then `RECOVERED`.
 - The script prints how long users saw errors.
 - Optional: Grafana (`kubectl -n monitoring port-forward svc/grafana 3000:3000`,
@@ -39,7 +39,7 @@ Run it from source against a port-forwarded Prometheus. Stop the in-cluster one
 first, so the two don't both roll back:
 
 ```powershell
-kubectl -n canary scale deploy/healer --replicas=0
+kubectl -n selfhealing scale deploy/healer --replicas=0
 kubectl -n monitoring port-forward svc/prometheus 9090:9090   # its own terminal
 python controller\healer.py --prom-url http://localhost:9090
 ```

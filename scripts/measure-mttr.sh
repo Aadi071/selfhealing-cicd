@@ -13,7 +13,9 @@ RUNS="${1:-1}"
 URL="${URL:-http://127.0.0.1:80}"
 HOST="${HOST_HEADER:-canary.127.0.0.1.nip.io}"
 k() { kubectl -n canary "$@"; }
-events() { k logs deploy/healer --tail=-1 | grep '"event"' || true; }
+healer() { kubectl -n selfhealing "$@"; }
+# The healer watches other apps too, so read only the events of this one.
+events() { healer logs deploy/healer --tail=-1 | grep '"namespace": "canary", "deployment": "canary-app"' || true; }
 
 log=$(mktemp)
 load_pid=""
@@ -31,8 +33,8 @@ load() {
   done
 }
 
-k rollout status deploy/healer --timeout=60s > /dev/null
-cooldown=$(k get deploy healer -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="COOLDOWN")].value}')
+healer rollout status deploy/healer --timeout=60s > /dev/null
+cooldown=$(healer get deploy healer -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="COOLDOWN")].value}')
 results=()
 
 for run in $(seq 1 "$RUNS"); do

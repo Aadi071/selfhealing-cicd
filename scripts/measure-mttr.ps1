@@ -18,11 +18,12 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-function Get-HealerEvent { @(kubectl -n canary logs deploy/healer --tail=-1 | Where-Object { $_ -like '*"event"*' }) }
+# The healer watches other apps too, so read only the events of this one.
+function Get-HealerEvent { @(kubectl -n selfhealing logs deploy/healer --tail=-1 | Where-Object { $_ -like '*"namespace": "canary", "deployment": "canary-app"*' }) }
 
-kubectl -n canary rollout status deploy/healer --timeout=60s | Out-Null
+kubectl -n selfhealing rollout status deploy/healer --timeout=60s | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "The healer is not running. Run .\quickstart.ps1 first." }
-$healerEnv = (kubectl -n canary get deploy healer -o json | Out-String | ConvertFrom-Json).spec.template.spec.containers[0].env
+$healerEnv = (kubectl -n selfhealing get deploy healer -o json | Out-String | ConvertFrom-Json).spec.template.spec.containers[0].env
 $cooldown = [int]($healerEnv | Where-Object { $_.name -eq "COOLDOWN" }).value
 $results = @()
 

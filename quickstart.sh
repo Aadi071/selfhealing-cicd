@@ -43,12 +43,14 @@ kubectl kustomize "$ROOT/k8s/apps/canary" \
   | sed 's#ghcr.io/aadi071/canary:dev#canary:dev#' | kubectl apply -f -
 
 say "deploying the self-healing controller (in-cluster)"
+# Earlier versions ran it in the canary namespace. Two healers would both roll back.
+kubectl -n canary delete deploy/healer rolebinding/healer role/healer serviceaccount/healer --ignore-not-found
 kubectl kustomize "$ROOT/k8s/controller" \
   | sed 's#ghcr.io/aadi071/healer:dev#healer:dev#' | kubectl apply -f -
 
 say "waiting for everything to be ready"
 kubectl -n canary     rollout status deploy/canary-app --timeout=240s
-kubectl -n canary     rollout status deploy/healer     --timeout=150s
+kubectl -n selfhealing rollout status deploy/healer    --timeout=150s
 kubectl -n monitoring rollout status deploy/prometheus --timeout=180s
 kubectl -n monitoring rollout status deploy/grafana    --timeout=180s
 
@@ -59,7 +61,7 @@ cat <<'EOF'
 ============================================================
 
 Watch the controller:
-  kubectl -n canary logs deploy/healer -f
+  kubectl -n selfhealing logs deploy/healer -f
 
 Open Grafana (anonymous view):
   kubectl -n monitoring port-forward svc/grafana 3000:3000

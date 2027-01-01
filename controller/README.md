@@ -28,8 +28,9 @@ because a plain `rollout undo` right after a rollback returns to the bad release
 It only rolls back a release that first shipped within the last hour (`--max-age`). An
 older one worked for that long, so the cause is probably elsewhere, such as a broken
 dependency. The healer then logs `NOT ROLLING BACK` once and changes nothing. Going back
-to an old version does not make it new again, so an outage can't push the app back
-through version after version.
+to an old version does not make it new again, so an outage can't push the app back past
+the first version that is older than that. If you shipped several versions within the
+hour, a long outage can still go back through them one after another.
 
 A new version gets its pods one at a time, 45s apart (`minReadySeconds` in
 `k8s/base/deployment.yaml`). The healer judges it from the first pod on, so it can stop a
@@ -77,15 +78,34 @@ python -m unittest discover -s controller
 
 ## In-cluster (prod, P5)
 
-`k8s/controller/` runs the healer as a Deployment with a **namespace-scoped**
-Role — it can undo a rollout but touch nothing else (least privilege, and a nice
-security talking point). The quickstart builds the image locally; CI does not build it yet.
+`k8s/controller/` runs one healer for all apps, in its own `selfhealing` namespace. It
+can only touch a namespace that grants it access — there it can undo a rollout, and
+nothing else (least privilege, and a nice security talking point). The quickstart
+builds the image locally; CI does not build it yet.
+
+### Add an app
+
+The app needs the pod labels and Prometheus annotations of `k8s/base/`, and has to
+count its requests in `http_requests_total` with a `status` label.
+
+1. Copy `k8s/controller/apps/canary.yaml`, change its namespace, and list the new file
+   in `k8s/controller/kustomization.yaml`.
+2. Add `namespace/deployment` to `APPS` in `k8s/controller/deployment.yaml`, separated
+   by a comma.
+3. Apply `k8s/controller/` the way your cluster does it (locally: `./quickstart.sh`).
+
+Each app gets its own loop, breach count and cooldown, so a slow rollback of one does
+not hold up another. Every log line starts with the app it is about. To watch a single
+app from your own machine, `--namespace` and `--deployment` still work.
 
 ## Design notes / honest limits
 
-- One healer watches one namespace. For multi-tenant (P6) you run one per app
-  namespace, or generalize to a cluster-scoped controller. Per-namespace keeps
-  RBAC tight and blast radius small.
+- One healer watches every app, so while it is down no app is protected.
+- If something that several apps share breaks, such as a database, every one of them
+  that shipped within `--max-age` is rolled back, which won't help.
+- All apps share the same settings, such as the error threshold.
+- Changing `APPS` restarts the healer. A rollback that already started is finished
+  first (for at most 150s); breach counts and cooldowns start again.
 - `rollout undo` reverts to the previous ReplicaSet, so there must be a prior
   good revision. If a *first* deploy is bad, the pipeline smoke test (P2) is the
   net that catches it — the two layers are complementary by design.
@@ -97,8 +117,8 @@ security talking point). The quickstart builds the image locally; CI does not bu
   down, or the app has almost no traffic, a bad version still reaches everyone.
 - For a minute after a rollback (`COOLDOWN`) the healer judges nothing. A second bad
   version shipped in that minute gets further: about 2 in 3 requests in our test.
-- If the healer is killed during a rollback, the canary wait can stay at 0 until the next
-  `kubectl apply`.
+- If the healer crashes or loses its node during a rollback, the canary wait
+  can stay at 0 until the next `kubectl apply`.
 - Age is only a hint. A bug that takes longer than `--max-age` to show, such as a slow
   memory leak, is reported but not rolled back. A dependency that breaks right after a
   deploy still causes a rollback, which won't help.

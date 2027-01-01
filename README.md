@@ -46,7 +46,7 @@ Then watch a green deploy heal itself:
 
 It ships a new version, waits until it is green, sends it traffic, breaks it, and
 times how long users see errors. To follow the controller's side of it:
-`kubectl -n canary logs deploy/healer -f`.
+`kubectl -n selfhealing logs deploy/healer -f`.
 
 A version that is broken from the start is stopped while most users are still on the old
 one:
@@ -68,7 +68,7 @@ outside the kind cluster.
 | `k8s/base/` | The manifest **contract**: Deployment, Service, Ingress, probes, `maxUnavailable: 0`. The shape every app conforms to. |
 | `k8s/observability/` | Standalone Prometheus + Grafana (resource-limited), dashboard, deploy annotations. |
 | `.github/workflows/` | Reusable deploy pipeline: build → GHCR → apply → rollout status. |
-| `controller/` | ★ Self-healing controller — watches Prometheus, rolls back on breach. |
+| `controller/` | ★ Self-healing controller — watches every app through Prometheus, rolls back on breach. |
 | `scripts/` | Smoke test, canary test, and the MTTR stopwatch: green → broken → rolled back → healthy. |
 | `docs/` | Setup guides for the local demo and the public box. |
 

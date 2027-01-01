@@ -172,10 +172,10 @@ Same demo as local, now against prod (the healer runs in-cluster this time):
 ```powershell
 # controller image ref is already ghcr.io/aadi071/healer; build+push it, then:
 kubectl apply -k k8s\controller
-kubectl -n canary rollout status deploy/healer
+kubectl -n selfhealing rollout status deploy/healer
 
 # drive load at https://canary.YOUR_DOMAIN/work, inject a fault, watch it heal:
-kubectl -n canary logs deploy/healer -f
+kubectl -n selfhealing logs deploy/healer -f
 ```
 
 ## Done when

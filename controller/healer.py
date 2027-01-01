@@ -21,24 +21,43 @@ Loop:
      the cause is probably elsewhere. That is reported as `rollback_skipped`.
   4. Cool down so the now-healthy previous version isn't immediately re-judged.
 
+One healer can watch many apps (--apps). Each app gets its own thread with its own
+loop, because a rollback blocks for minutes and must not leave the others unwatched.
+
 Pure stdlib + kubectl. Runs locally against a port-forwarded Prometheus during
 the dev loop, or in-cluster (see k8s/controller/) in prod.
 """
 import argparse
+import copy
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
 
+OUTPUT = threading.Lock()
+# Set when the healer has to stop. A rollback that already started is finished first.
+STOP = threading.Event()
+
+
+def emit(line: str) -> None:
+    with OUTPUT:  # two apps must not write into the same line
+        print(line, flush=True)
+
+
 def log(msg: str) -> None:
+    """Each app's thread is named after the app, so every line says whose it is."""
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
-    print(f"[{ts}] {msg}", flush=True)
+    thread = threading.current_thread()
+    app = "" if thread is threading.main_thread() else f"{thread.name}: "
+    emit(f"[{ts}] {app}{msg}")
 
 
 REVISION = "deployment.kubernetes.io/revision"
@@ -76,7 +95,11 @@ def prom_query(prom_url: str, expr: str):
 
 def run(cmd: list) -> int:
     log("  $ " + " ".join(cmd))
-    return subprocess.run(cmd, check=False).returncode
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True) as p:
+        for line in p.stdout:
+            log("    " + line.rstrip())
+    return p.returncode
 
 
 def kubectl_json(namespace: str, *args) -> dict:
@@ -152,7 +175,7 @@ class Healer:
             event["mttr_seconds"] = round(mttr, 1)
             event["signal_confirmed"] = self._confirm_recovered()
             log(f"RECOVERED. MTTR (first breach -> healthy pods) = {mttr:.1f}s")
-        print(json.dumps(event), flush=True)
+        emit(json.dumps(event))
         self._reset()
         self.cooldown_until = time.monotonic() + a.cooldown
 
@@ -164,8 +187,8 @@ class Healer:
         reason = (f"this release is {self._age() / 60:.0f} minutes old "
                   f"(limit {a.max_age / 60:.0f}), so it is probably not the cause")
         log(f"NOT ROLLING BACK: {reason}. The app is failing and needs a person.")
-        print(json.dumps({"event": "rollback_skipped", "namespace": a.namespace,
-                          "deployment": a.deployment, "reason": reason}), flush=True)
+        emit(json.dumps({"event": "rollback_skipped", "namespace": a.namespace,
+                         "deployment": a.deployment, "reason": reason}))
 
     def _undo(self):
         """Roll back and wait for healthy pods. Returns None, or why it failed."""
@@ -257,7 +280,8 @@ class Healer:
                     return True
             except NoSignal:
                 pass
-            time.sleep(self.a.interval)
+            if STOP.wait(self.a.interval):
+                break
         log("note: pods are healthy, but live traffic did not confirm the recovery")
         return False
 
@@ -308,23 +332,63 @@ class Healer:
         log(f"threshold={a.threshold:.0%} window={a.window} "
             f"need {a.breaches} consecutive breaches, interval={a.interval}s"
             + (" [DRY-RUN]" if a.dry_run else ""))
-        while True:
+        while not STOP.is_set():
             started = time.monotonic()
             try:
                 self.tick()
             except Exception as e:
                 log(f"ERROR in loop: {e}")
             # The check itself takes time; without this it would slow detection.
-            time.sleep(max(0.0, a.interval - (time.monotonic() - started)))
+            STOP.wait(max(0.0, a.interval - (time.monotonic() - started)))
 
 
 def env(k, d):
     return os.environ.get(k, d)
 
 
+def parse_apps(text: str) -> list:
+    """"ns/deployment,ns/deployment" -> [(ns, deployment), ...]"""
+    apps = []
+    for item in re.split(r"[,\s]+", text.strip(", \t\r\n")):
+        namespace, slash, deployment = item.partition("/")
+        if not (namespace and slash and deployment) or "/" in deployment:
+            raise ValueError(f"'{item}' is not namespace/deployment")
+        if (namespace, deployment) in apps:
+            raise ValueError(f"{item} is listed twice, and both would roll it back")
+        apps.append((namespace, deployment))
+    return apps
+
+
+def watch(a, apps: list) -> int:
+    """Run one loop per app until we are told to stop."""
+    threads = []
+    for namespace, deployment in apps:
+        mine = copy.copy(a)
+        mine.namespace, mine.deployment = namespace, deployment
+        threads.append(threading.Thread(target=Healer(mine).run_forever, daemon=True,
+                                        name=f"{namespace}/{deployment}"))
+    try:
+        for t in threads:
+            t.start()
+        while all(t.is_alive() for t in threads):
+            time.sleep(1)
+        log("ERROR: an app is no longer watched, so stop and let Kubernetes restart us")
+        code = 1
+    except (KeyboardInterrupt, SystemExit):
+        log("stopping; a rollback that already started is finished first")
+        code = 0
+    STOP.set()
+    for t in threads:
+        t.join()
+    return code
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Self-healing rollback controller")
     p.add_argument("--prom-url", default=env("PROM_URL", "http://localhost:9090"))
+    p.add_argument("--apps", default=env("APPS", ""),
+                   help="apps to watch, as namespace/deployment,namespace/deployment "
+                        "(replaces --namespace and --deployment)")
     p.add_argument("--namespace", default=env("NAMESPACE", "canary"))
     p.add_argument("--deployment", default=env("DEPLOYMENT", "canary-app"))
     p.add_argument("--threshold", type=float, default=float(env("THRESHOLD", "0.20")),
@@ -343,13 +407,13 @@ def main(argv=None):
                    help="ignore error ratio below this request rate (idle app)")
     p.add_argument("--dry-run", action="store_true", default=env("DRY_RUN", "") == "true")
     a = p.parse_args(argv)
+    try:
+        apps = parse_apps(a.apps) if a.apps.strip() else [(a.namespace, a.deployment)]
+    except ValueError as e:
+        p.error(f"--apps: {e}")
     # As PID 1 in a container, SIGTERM is ignored unless handled.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    try:
-        Healer(a).run_forever()
-    except KeyboardInterrupt:
-        log("stopped")
-        return 0
+    return watch(a, apps)
 
 
 if __name__ == "__main__":
